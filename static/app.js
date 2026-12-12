@@ -96,3 +96,54 @@ $("wallet").addEventListener("click", async () => {
   }
 });
 runScan();
+
+// ---- Cometaz Solana Scout: two-table ranking --------------------------- //
+function cometazTable(title, rows) {
+  if (!rows.length) return `<h2>${title}</h2><p>No candidate passed the safety gate.</p>`;
+  const body = rows.map(p => {
+    const rel = p.metrics.rel_rate_change_pct;
+    return `<tr><td><strong>${esc(p.grade)}</strong></td><td>${esc(p.symbol)}</td>
+      <td>${p.score}</td><td>$${Number(p.price_usd).toPrecision(4)}</td>
+      <td>$${Math.round(p.reserve_usd).toLocaleString()}</td>
+      <td>$${Math.round(p.volume_24h_usd).toLocaleString()}</td>
+      <td>${rel["24h"] ?? "—"}%</td><td>${rel["168h"] ?? "—"}%</td>
+      <td>${p.metrics.pf_last_pct}%</td><td>${p.holders.toLocaleString()}</td>
+      <td>${p.top10_pct}%</td>
+      <td><a href="https://solscan.io/token/${esc(p.token_address)}" target="_blank" rel="noopener">Solscan</a></td></tr>`;
+  }).join("");
+  return `<h2>${title}</h2><table><thead><tr><th>Grade</th><th>Coin</th><th>Score</th>
+    <th>Price</th><th>Liquidity</th><th>Vol 24h</th><th>Rel 24h</th><th>Rel 7d</th>
+    <th>PF last</th><th>Holders</th><th>Top10</th><th></th></tr></thead>
+    <tbody>${body}</tbody></table>`;
+}
+
+async function runCometaz() {
+  const btn = $("scan");
+  btn.disabled = true;
+  $("status").textContent = "Cometaz agent is scanning Solana pools (CoinGecko onchain)…";
+  try {
+    const res = await fetch("/api/cometaz");
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+    $("source").textContent =
+      `Source: ${d.source} · ${new Date(d.generated_at_utc).toLocaleString()} · ` +
+      `${d.universe_mints} mints screened · ${d.api_calls} API calls · benchmark ${d.sol_benchmark_pool}`;
+    $("results").innerHTML = "";
+    $("cometaz").innerHTML =
+      cometazTable("Stable table (≥30 days, liquidity ≥$500k)", d.stable) +
+      cometazTable("Emerging table (≥5 days, liquidity ≥$150k)", d.emerging) +
+      `<p class="source">${d.rejected.length} rejected by the safety gate · ` +
+      `${d.meme_watch.length} new/meme on watch only. ${esc(d.note)}</p>`;
+    $("status").textContent = "Cometaz scan complete.";
+  } catch (err) {
+    $("cometaz").innerHTML = `<p class="error">Cometaz scan failed: ${esc(err.message)}<br>
+      Nothing was fabricated — the live table needs a CoinGecko Analyst key in .env.</p>`;
+    $("status").textContent = "";
+  } finally {
+    btn.disabled = false;
+  }
+}
+$("scan").removeEventListener("click", runScan);
+$("scan").addEventListener("click", () => {
+  if ($("mode").value === "live") runCometaz(); else runScan();
+});
