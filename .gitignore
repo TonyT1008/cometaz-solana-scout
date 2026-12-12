@@ -1,0 +1,5 @@
+.env
+__pycache__/
+*.pyc
+PLAN.md
+SUBMISSION_DRAFT.md

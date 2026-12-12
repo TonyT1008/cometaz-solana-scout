@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Long-Tail SB1 Scout — Solana research agent</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>Long-Tail SB1 Scout</h1>
+    <p class="sub">An autonomous research agent for Solana's long tail. It discovers pools,
+    applies a safety gate, arms the sb1 pending entry (BB lower &times; 0.96, SL &minus;1%, TP +4%),
+    and shows the gap-open risk behind every number. Paper only — it never trades.</p>
+  </div>
+  <button id="wallet" type="button">Connect Solana wallet</button>
+</header>
+
+<section class="pipeline" aria-label="Agent pipeline">
+  <span>1 · Discover pools</span><span>2 · Safety gate</span><span>3 · sb1 signal</span>
+  <span>4 · Gap-risk check</span><span>5 · Paper plan + memo</span>
+</section>
+
+<section class="controls">
+  <label>Data
+    <select id="mode">
+      <option value="preview">Live preview (GeckoTerminal)</option>
+      <option value="live">CoinGecko Pro API (Analyst key)</option>
+      <option value="sample">Offline sample</option>
+    </select>
+  </label>
+  <label>Paper capital (USD)
+    <input id="capital" type="number" value="10000" min="10" step="100">
+  </label>
+  <button id="scan" type="button">Run agent scan</button>
+  <span id="status" role="status"></span>
+</section>
+
+<p id="source" class="source"></p>
+<main id="results"></main>
+
+<footer>
+  <p>Data by CoinGecko API / GeckoTerminal. Research tool only — not financial advice.
+  Model fills assume exits exactly at SL/TP; real gap-open fills can be worse, which is
+  why the agent reports gap statistics next to every signal.</p>
+</footer>
+<script src="/app.js"></script>
+</body>
+</html>
