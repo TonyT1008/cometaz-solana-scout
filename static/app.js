@@ -65,6 +65,7 @@ async function runScan() {
     $("source").textContent =
       `Source: ${data.source} · ${new Date(data.generated_at * 1000).toLocaleString()} · ` +
       `${data.candidates.length} candidates after the safety gate`;
+    $("cometaz").innerHTML = "";
     $("results").innerHTML = `<div class="grid">${data.candidates.map(card).join("")}</div>`;
     document.querySelectorAll(".card canvas").forEach((canvas, i) =>
       drawChart(canvas, data.candidates[i].closes,
@@ -79,7 +80,6 @@ async function runScan() {
   }
 }
 
-$("scan").addEventListener("click", runScan);
 $("wallet").addEventListener("click", async () => {
   const provider = window.solana;
   if (!provider?.isPhantom) {
@@ -95,8 +95,6 @@ $("wallet").addEventListener("click", async () => {
     $("status").textContent = "Wallet connection was declined.";
   }
 });
-runScan();
-
 // ---- Cometaz Solana Scout: two-table ranking --------------------------- //
 function cometazTable(title, rows) {
   if (!rows.length) return `<h2>${title}</h2><p>No candidate passed the safety gate.</p>`;
@@ -143,7 +141,13 @@ async function runCometaz() {
     btn.disabled = false;
   }
 }
-$("scan").removeEventListener("click", runScan);
-$("scan").addEventListener("click", () => {
+// Single dispatcher: first load and button use the same routing, and
+// switching modes clears the other flow's results.
+function dispatch() {
+  $("results").innerHTML = "";
+  $("cometaz").innerHTML = "";
   if ($("mode").value === "live") runCometaz(); else runScan();
-});
+}
+$("scan").addEventListener("click", dispatch);
+$("mode").addEventListener("change", dispatch);
+dispatch();
