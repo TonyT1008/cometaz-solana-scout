@@ -79,10 +79,12 @@ class Collector:
         self.errors = []
         self._lock = threading.Lock()
 
-    def get(self, path):
+    def _count(self):
         with self._lock:
             self.calls += 1
-        return self.src._get(path)
+
+    def get(self, path):
+        return self.src._get(path, on_attempt=self._count)
 
     def discover(self):
         pools = []
@@ -355,14 +357,8 @@ def run_snapshot():
                 rejected.append(pool)
 
     # SOL benchmark candles (top-reserve wSOL pool)
-    sol_pools = normalize(col.get(
-        f"/onchain/networks/solana/tokens/{app.seg(WSOL)}/pools"
-        "?include=base_token,quote_token,dex&page=1"))
-    sol_pools = [p for p in sol_pools
-                 if (p["symbol"] or "").upper() in ("SOL", "WSOL")
-                 and (p["reserve_usd"] or 0) < 100_000_000]
-    if not sol_pools:
-        col.errors.append("SOL benchmark pool not found")
+    def benchmark_unavailable(reason):
+        col.errors.append(reason)
         return {
             "generated_at_utc": datetime.fromtimestamp(now, timezone.utc).isoformat(),
             "source": "CoinGecko Pro API onchain (Analyst key, server-side only)",
@@ -373,8 +369,23 @@ def run_snapshot():
             "rejected": rejected, "meme_watch": meme_watch,
             "note": "SOL benchmark unavailable; scoring skipped this snapshot.",
         }
+
+    try:
+        sol_pools = normalize(col.get(
+            f"/onchain/networks/solana/tokens/{app.seg(WSOL)}/pools"
+            "?include=base_token,quote_token,dex&page=1"))
+    except Exception as exc:
+        return benchmark_unavailable(f"SOL benchmark pool fetch failed: {exc}")
+    sol_pools = [p for p in sol_pools
+                 if p["token_address"] == WSOL
+                 and (p["reserve_usd"] or 0) < 100_000_000]
+    if not sol_pools:
+        return benchmark_unavailable("SOL benchmark pool not found")
     sol_pool = max(sol_pools, key=lambda p: p["reserve_usd"] or 0)
-    sol_candles = col.candles_4h(sol_pool["pool_address"])
+    try:
+        sol_candles = col.candles_4h(sol_pool["pool_address"])
+    except Exception as exc:
+        return benchmark_unavailable(f"SOL benchmark candles failed: {exc}")
     sol_by_ts = {c["ts"]: c["close"] for c in sol_candles if c["ts"] + 4 * 3600 <= now}
     sol_closed = [c for c in sol_candles if c["ts"] + 4 * 3600 <= now]
     sol_series = [round(c["close"] / sol_closed[-84]["close"], 4)

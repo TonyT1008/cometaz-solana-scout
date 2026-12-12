@@ -52,10 +52,8 @@ SCAN_LIMIT = 24
 # Majors / wrapped / liquid-staking / stablecoins are not the long tail, and
 # their mint authority is legitimately live (bridged supply), so the safety
 # gate would reject them for the wrong reason.
-EXCLUDE_SYMBOLS = {"SOL", "WSOL", "USDC", "USDT", "USD1", "PYUSD", "USDG",
-                   "WBTC", "WETH", "CBBTC", "JITOSOL", "MSOL", "BSOL",
-                   "SLUSD", "EURC", "FDUSD", "TUSD", "DAI"}
 # Exclusion is by mint, not symbol: symbols can be spoofed or duplicated.
+# Mint addresses verified against CoinGecko platforms/onchain search 2026-12-11.
 EXCLUDE_MINTS = {
     "So11111111111111111111111111111111111111112",   # wSOL
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
@@ -65,6 +63,15 @@ EXCLUDE_MINTS = {
     "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs",  # wETH (Wormhole)
     "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",   # cbBTC
     "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn",  # JitoSOL
+    "USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB",   # USD1
+    "2u1tszSeqZ3qBWF3uNGPFc8TzMk2tdiwknnRMWGWjGWH",  # USDG
+    "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So",   # mSOL
+    "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1",   # bSOL
+    "92B5Ubkm5JBVGQeEeMnrkmmL6NpAGAirUua62BWAhZyJ",  # sLUSD
+    "HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr",  # EURC
+    "9zNQRsGLjNKwCUU5Gq5LR8beUCPzQMVMqKAi3SSZh54u",  # FDUSD
+    "HTCuXLqLsNo3tnnnbX1fBHNZWRMjMJ7ZzrkiVq77ywaX",   # TUSD
+    "DaiZqErCJGz4Faic55zWHHWAd6L3KS3zkMe6ifiQ24Je",   # DAI (bridged)
 }
 
 # Established Solana tokens the agent always watches (mint addresses).
@@ -130,10 +137,16 @@ def seg(value: str) -> str:
 
 
 def fetch_json(url: str, headers: dict | None = None, timeout: int = 20,
-               attempts: int = 3) -> dict:
-    """GET JSON with bounded retry on 429/5xx/network errors."""
+               attempts: int = 3, on_attempt=None) -> dict:
+    """GET JSON with bounded retry on 429/5xx/network errors.
+
+    on_attempt, when given, is called once per HTTP request actually sent,
+    so callers can count retries in their API-call totals.
+    """
     last = None
     for attempt in range(attempts):
+        if on_attempt:
+            on_attempt()
         req = urllib.request.Request(
             url,
             headers={"Accept": "application/json",
@@ -380,6 +393,7 @@ class Source:
 
     def __init__(self, mode: str):
         self.mode = mode
+        self.errors: list[str] = []
         self.key = os.environ.get("COINGECKO_API_KEY", "").strip()
         if mode == "live" and not self.key:
             raise RuntimeError("COINGECKO_API_KEY is not set — claim the hackathon "
@@ -390,10 +404,11 @@ class Source:
         return ("CoinGecko Pro API (Analyst key)" if self.mode == "live"
                 else "GeckoTerminal public API — CoinGecko onchain data (preview)")
 
-    def _get(self, path: str) -> dict:
+    def _get(self, path: str, on_attempt=None) -> dict:
         if self.mode == "live":
-            return fetch_json(f"{PRO_BASE}{path}", {"x-cg-pro-api-key": self.key})
-        return fetch_json(f"{GT_BASE}{path}")
+            return fetch_json(f"{PRO_BASE}{path}", {"x-cg-pro-api-key": self.key},
+                              on_attempt=on_attempt)
+        return fetch_json(f"{GT_BASE}{path}", on_attempt=on_attempt)
 
     def discover(self) -> list[dict]:
         pools: list[dict] = []
@@ -409,16 +424,16 @@ class Source:
                 })
                 try:
                     pools += normalize_pools(self._get(f"/onchain/pools/megafilter?{q}"))
-                except Exception:
-                    continue
+                except Exception as exc:
+                    self.errors.append(f"megafilter page {page}: {exc}")
         else:
             for page in (1, 2):
-                payload = self._get("/networks/solana/trending_pools"
-                                    f"?include=base_token,quote_token,dex&page={page}")
                 try:
+                    payload = self._get("/networks/solana/trending_pools"
+                                        f"?include=base_token,quote_token,dex&page={page}")
                     pools += normalize_pools(payload)
-                except Exception:
-                    continue
+                except Exception as exc:
+                    self.errors.append(f"trending page {page}: {exc}")
         pools = [p for p in pools
                  if (p["reserve_usd"] or 0) >= MIN_RESERVE_USD
                  and (p["volume_24h_usd"] or 0) >= MIN_VOLUME_24H_USD
@@ -519,14 +534,22 @@ def _scan_uncached(mode, capital, cache_key):
     src = Source(mode)
     pools = src.discover()
 
+    errors = list(src.errors)
+
     def work(pool):
-        candles = src.candles(pool["pool_address"])
+        try:
+            candles = src.candles(pool["pool_address"])
+        except Exception as exc:
+            errors.append(f"candles {pool.get('symbol')}: {exc}")
+            out = evaluate(pool, [], None, capital)
+            out["reject_reasons"].append(f"Candle fetch failed: {exc}")
+            return out
         info = src.token_info(pool["token_address"])
         return evaluate(pool, candles, info, capital)
 
     with ThreadPoolExecutor(max_workers=8) as ex:
         candidates = list(ex.map(work, pools))
-    result = {"mode": mode, "source": src.label,
+    result = {"mode": mode, "source": src.label, "errors": errors,
               "generated_at": int(time.time()), "candidates": rank(candidates)}
     _cache[cache_key] = (time.time(), result)
     return result
