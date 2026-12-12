@@ -4,7 +4,9 @@ An autonomous **scout for Solana's long tail**, built for the CoinGecko ×
 Superteam **Long Tail** hackathon (AI Agents track).
 
 Thousands of Solana pools compete for attention; most are unsafe or
-untradeable. This agent screens them on a schedule a human cannot keep:
+untradeable. This agent screens them on demand (one click or one
+command; results cached 15 minutes so repeat views do not burn API
+quota):
 
 1. **Discovers** Solana pools with CoinGecko onchain data (megafilter,
    liquidity floor, volume-ranked), deduplicates by mint and picks each

@@ -20,7 +20,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import statistics
+import threading
 import sys
 import time
 import urllib.error
@@ -53,6 +55,17 @@ SCAN_LIMIT = 24
 EXCLUDE_SYMBOLS = {"SOL", "WSOL", "USDC", "USDT", "USD1", "PYUSD", "USDG",
                    "WBTC", "WETH", "CBBTC", "JITOSOL", "MSOL", "BSOL",
                    "SLUSD", "EURC", "FDUSD", "TUSD", "DAI"}
+# Exclusion is by mint, not symbol: symbols can be spoofed or duplicated.
+EXCLUDE_MINTS = {
+    "So11111111111111111111111111111111111111112",   # wSOL
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # USDC
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
+    "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",  # PYUSD
+    "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",  # wBTC (Wormhole)
+    "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs",  # wETH (Wormhole)
+    "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",   # cbBTC
+    "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn",  # JitoSOL
+}
 
 # Established Solana tokens the agent always watches (mint addresses).
 # Discovery by 24h volume alone is dominated by brand-new hype pools with
@@ -71,6 +84,13 @@ PRO_BASE = "https://pro-api.coingecko.com/api/v3"
 GT_BASE = "https://api.geckoterminal.com/api/v2"
 
 _cache: dict = {}
+_scan_locks: dict = {}
+_locks_guard = threading.Lock()
+
+
+def _lock_for(key):
+    with _locks_guard:
+        return _scan_locks.setdefault(key, threading.Lock())
 
 
 def load_env() -> None:
@@ -99,14 +119,42 @@ def fnum(value, default=None):
         return default
 
 
-def fetch_json(url: str, headers: dict | None = None, timeout: int = 20) -> dict:
-    req = urllib.request.Request(
-        url,
-        headers={"Accept": "application/json", "User-Agent": "long-tail-sb1-scout/0.1",
-                 **(headers or {})},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+_BASE58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+
+
+def seg(value: str) -> str:
+    """Validate a Solana address and URL-encode it as one path segment."""
+    if not value or not _BASE58.match(str(value)):
+        raise ValueError(f"invalid Solana address: {value!r}")
+    return urllib.parse.quote(str(value), safe="")
+
+
+def fetch_json(url: str, headers: dict | None = None, timeout: int = 20,
+               attempts: int = 3) -> dict:
+    """GET JSON with bounded retry on 429/5xx/network errors."""
+    last = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json",
+                     "User-Agent": "cometaz-solana-scout/0.2", **(headers or {})},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code != 429 and exc.code < 500:
+                raise
+            delay = exc.headers.get("Retry-After") if exc.headers else None
+            wait = min(float(delay), 10.0) if delay and delay.replace(".", "", 1).isdigit() \
+                else 1.0 * (2 ** attempt)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            last = exc
+            wait = 1.0 * (2 ** attempt)
+        if attempt < attempts - 1:
+            time.sleep(wait)
+    raise last
 
 
 def bollinger_lower(closes: list[float], period: int = BB_PERIOD, k: float = BB_K):
@@ -206,10 +254,11 @@ def evaluate(pool: dict, candles: list[dict], info: dict | None,
         if gt_score is not None and gt_score < MIN_GT_SCORE:
             rejects.append(f"GT score {gt_score:.0f} is below the {MIN_GT_SCORE:.0f} gate.")
     else:
-        reasons.append("Token Info unavailable — safety fields are unverified, treat with care.")
+        rejects.append("Token Info unavailable — safety cannot be verified, "
+                       "candidate is not ranked as gate-passed.")
 
     # --- sb1 signal: BB on completed hourly closes only ---
-    completed = [c for c in candles if c["ts"] + 3600 <= now_ts] or candles
+    completed = [c for c in candles if c["ts"] + 3600 <= now_ts]
     closes = [c["close"] for c in completed]
     bb = bollinger_lower(closes)
     signal = None
@@ -232,7 +281,7 @@ def evaluate(pool: dict, candles: list[dict], info: dict | None,
             f"BB(20,2) lower from {len(closes)} completed 1H closes; sb1 pending "
             f"entry is lower x 0.96, currently {distance_pct:+.2f}% away.")
     else:
-        rejects.append(f"Only {len(closes)} hourly closes — BB(20) needs 20.")
+        rejects.append(f"Only {len(closes)} completed hourly closes — BB(20) needs 20.")
 
     gaps = gap_stats(completed)
     if gaps["gap_down_ge_1pct"] is not None:
@@ -358,16 +407,22 @@ class Source:
                     "include": "base_token,quote_token,dex,network",
                     "page": page,
                 })
-                pools += normalize_pools(self._get(f"/onchain/pools/megafilter?{q}"))
+                try:
+                    pools += normalize_pools(self._get(f"/onchain/pools/megafilter?{q}"))
+                except Exception:
+                    continue
         else:
             for page in (1, 2):
                 payload = self._get("/networks/solana/trending_pools"
                                     f"?include=base_token,quote_token,dex&page={page}")
-                pools += normalize_pools(payload)
+                try:
+                    pools += normalize_pools(payload)
+                except Exception:
+                    continue
         pools = [p for p in pools
                  if (p["reserve_usd"] or 0) >= MIN_RESERVE_USD
                  and (p["volume_24h_usd"] or 0) >= MIN_VOLUME_24H_USD
-                 and (p["symbol"] or "").upper() not in EXCLUDE_SYMBOLS]
+                 and p["token_address"] not in EXCLUDE_MINTS]
         pools.sort(key=lambda p: p["volume_24h_usd"] or 0, reverse=True)
         # watchlist first (guaranteed history), then discovery by volume;
         # one pool per token
@@ -384,7 +439,7 @@ class Source:
         for mint in WATCHLIST_MINTS:
             try:
                 payload = self._get(
-                    f"{prefix}/networks/solana/tokens/{mint}/pools"
+                    f"{prefix}/networks/solana/tokens/{seg(mint)}/pools"
                     "?include=base_token,quote_token,dex&page=1")
                 pools = [p for p in normalize_pools(payload)
                          if (p["reserve_usd"] or 0) >= MIN_RESERVE_USD]
@@ -396,14 +451,14 @@ class Source:
 
     def candles(self, pool_address: str) -> list[dict]:
         prefix = "/onchain" if self.mode == "live" else ""
-        payload = self._get(f"{prefix}/networks/solana/pools/{pool_address}"
+        payload = self._get(f"{prefix}/networks/solana/pools/{seg(pool_address)}"
                             f"/ohlcv/hour?aggregate=1&limit=168&currency=usd&token=base")
         return parse_ohlcv(payload)
 
     def token_info(self, token_address: str) -> dict | None:
         prefix = "/onchain" if self.mode == "live" else ""
         try:
-            payload = self._get(f"{prefix}/networks/solana/tokens/{token_address}/info")
+            payload = self._get(f"{prefix}/networks/solana/tokens/{seg(token_address)}/info")
             return (payload.get("data") or {}).get("attributes")
         except Exception:
             return None
@@ -453,9 +508,14 @@ def scan(mode: str, capital: float = 10_000.0) -> dict:
     if mode == "sample":
         return sample_scan(capital)
     cache_key = (mode, capital)
-    hit = _cache.get(cache_key)
-    if hit and time.time() - hit[0] < CACHE_TTL_S:
-        return hit[1]
+    with _lock_for(cache_key):  # single-flight: concurrent requests share one scan
+        hit = _cache.get(cache_key)
+        if hit and time.time() - hit[0] < CACHE_TTL_S:
+            return hit[1]
+        return _scan_uncached(mode, capital, cache_key)
+
+
+def _scan_uncached(mode, capital, cache_key):
     src = Source(mode)
     pools = src.discover()
 
@@ -498,12 +558,13 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/cometaz":
             try:
                 import cometaz as cometaz_mod
-                cached = _cache.get("cometaz")
-                if cached and time.time() - cached[0] < 900:
-                    return self._json(cached[1])
-                snapshot = cometaz_mod.run_snapshot()
-                _cache["cometaz"] = (time.time(), snapshot)
-                return self._json(snapshot)
+                with _lock_for("cometaz"):
+                    cached = _cache.get("cometaz")
+                    if cached and time.time() - cached[0] < 900:
+                        return self._json(cached[1])
+                    snapshot = cometaz_mod.run_snapshot()
+                    _cache["cometaz"] = (time.time(), snapshot)
+                    return self._json(snapshot)
             except Exception as exc:
                 return self._json({"error": str(exc)}, 502)
         if parsed.path == "/api/health":

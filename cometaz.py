@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import math
 import statistics
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -76,9 +77,11 @@ class Collector:
         self.src = app.Source("live")
         self.calls = 0
         self.errors = []
+        self._lock = threading.Lock()
 
     def get(self, path):
-        self.calls += 1
+        with self._lock:
+            self.calls += 1
         return self.src._get(path)
 
     def discover(self):
@@ -86,17 +89,20 @@ class Collector:
         for page in range(1, 16):
             q = (f"networks=solana&reserve_in_usd_min=150000&sort=h24_volume_usd_desc"
                  f"&include=base_token,quote_token,dex,network&page={page}")
-            pools += normalize(self.get(f"/onchain/pools/megafilter?{q}"))
+            try:
+                pools += normalize(self.get(f"/onchain/pools/megafilter?{q}"))
+            except Exception as exc:
+                self.errors.append(f"megafilter page {page}: {exc}")
         for mint in app.WATCHLIST_MINTS:
             try:
                 pools += normalize(self.get(
-                    f"/onchain/networks/solana/tokens/{mint}/pools"
+                    f"/onchain/networks/solana/tokens/{app.seg(mint)}/pools"
                     "?include=base_token,quote_token,dex&page=1"))
             except Exception as exc:
                 self.errors.append(f"watchlist {mint[:6]}: {exc}")
         # exclude majors/stable/wrapped as base token
         pools = [p for p in pools
-                 if (p["symbol"] or "").upper() not in app.EXCLUDE_SYMBOLS
+                 if p["token_address"] not in app.EXCLUDE_MINTS
                  and (p["reserve_usd"] or 0) < 100_000_000]  # fake-reserve guard
         # main pool per mint: liquidity + volume, preferred quote bonus
         by_mint = {}
@@ -113,14 +119,14 @@ class Collector:
 
     def token_info(self, mint):
         try:
-            d = self.get(f"/onchain/networks/solana/tokens/{mint}/info")
+            d = self.get(f"/onchain/networks/solana/tokens/{app.seg(mint)}/info")
             return (d.get("data") or {}).get("attributes")
         except Exception as exc:
             self.errors.append(f"token_info {mint[:6]}: {exc}")
             return None
 
     def candles_4h(self, pool_address):
-        d = self.get(f"/onchain/networks/solana/pools/{pool_address}"
+        d = self.get(f"/onchain/networks/solana/pools/{app.seg(pool_address)}"
                      "/ohlcv/hour?aggregate=4&limit=180&currency=usd&token=base")
         return app.parse_ohlcv(d)
 
@@ -350,11 +356,23 @@ def run_snapshot():
 
     # SOL benchmark candles (top-reserve wSOL pool)
     sol_pools = normalize(col.get(
-        f"/onchain/networks/solana/tokens/{WSOL}/pools"
+        f"/onchain/networks/solana/tokens/{app.seg(WSOL)}/pools"
         "?include=base_token,quote_token,dex&page=1"))
     sol_pools = [p for p in sol_pools
                  if (p["symbol"] or "").upper() in ("SOL", "WSOL")
                  and (p["reserve_usd"] or 0) < 100_000_000]
+    if not sol_pools:
+        col.errors.append("SOL benchmark pool not found")
+        return {
+            "generated_at_utc": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            "source": "CoinGecko Pro API onchain (Analyst key, server-side only)",
+            "api_calls": col.calls, "errors": col.errors,
+            "universe_mints": len(universe), "preliminary": len(prelim),
+            "sol_benchmark_pool": None, "sol_rate_series": [],
+            "stable": [], "emerging": [],
+            "rejected": rejected, "meme_watch": meme_watch,
+            "note": "SOL benchmark unavailable; scoring skipped this snapshot.",
+        }
     sol_pool = max(sol_pools, key=lambda p: p["reserve_usd"] or 0)
     sol_candles = col.candles_4h(sol_pool["pool_address"])
     sol_by_ts = {c["ts"]: c["close"] for c in sol_candles if c["ts"] + 4 * 3600 <= now}
@@ -365,7 +383,13 @@ def run_snapshot():
     candidates = tables["stable"] + tables["emerging"]
     def enrich(pool):
         pool["trades_flow"] = col.trades_flow(pool["pool_address"])
-        candles = col.candles_4h(pool["pool_address"])
+        try:
+            candles = col.candles_4h(pool["pool_address"])
+        except Exception as exc:
+            col.errors.append(f"candles {pool['symbol']}: {exc}")
+            pool["grade"] = "Reject"
+            pool["gate_fails"] = [f"candles unavailable: {exc}"]
+            return pool
         scored, err = score_candidate(pool, candles, sol_by_ts, now)
         if scored is None:
             pool["grade"] = "Reject"
@@ -461,7 +485,10 @@ chưa loại ví pool/treasury nên có thể bị thổi phồng.
     chart_data = {"SOL": snapshot["sol_rate_series"]}
     for p in top:
         chart_data[p["symbol"]] = p["metrics"]["rel_series"]
-    html = CHART_HTML.replace("__DATA__", json.dumps(chart_data))
+    safe_json = (json.dumps(chart_data)
+                 .replace("<", "\\u003c").replace(">", "\\u003e")
+                 .replace("&", "\\u0026"))
+    html = CHART_HTML.replace("__DATA__", safe_json)
     (out / "chart.html").write_text(html)
     return out
 
@@ -489,8 +516,10 @@ Object.entries(data).forEach(([name, series], i) => {
     j ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
   });
   ctx.stroke();
-  document.getElementById("legend").innerHTML +=
-    `<span style="color:${colors[i % colors.length]}">■ ${name} (${series[series.length-1]})</span> &nbsp;`;
+  const span = document.createElement("span");
+  span.style.color = colors[i % colors.length];
+  span.textContent = `■ ${name} (${series[series.length-1]})  `;
+  document.getElementById("legend").appendChild(span);
 });
 </script></body>
 """
