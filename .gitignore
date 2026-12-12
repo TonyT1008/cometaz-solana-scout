@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 PLAN.md
 SUBMISSION_DRAFT.md
+results/
+VIDEO_SCRIPT.md

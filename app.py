@@ -51,7 +51,8 @@ SCAN_LIMIT = 24
 # their mint authority is legitimately live (bridged supply), so the safety
 # gate would reject them for the wrong reason.
 EXCLUDE_SYMBOLS = {"SOL", "WSOL", "USDC", "USDT", "USD1", "PYUSD", "USDG",
-                   "WBTC", "WETH", "CBBTC", "JITOSOL", "MSOL", "BSOL"}
+                   "WBTC", "WETH", "CBBTC", "JITOSOL", "MSOL", "BSOL",
+                   "SLUSD", "EURC", "FDUSD", "TUSD", "DAI"}
 
 # Established Solana tokens the agent always watches (mint addresses).
 # Discovery by 24h volume alone is dominated by brand-new hype pools with
@@ -351,7 +352,7 @@ class Source:
             for page in range(1, 9):
                 q = urllib.parse.urlencode({
                     "networks": "solana",
-                    "reserve_usd_min": MIN_RESERVE_USD,
+                    "reserve_in_usd_min": MIN_RESERVE_USD,
                     "volume_24h_usd_min": MIN_VOLUME_24H_USD,
                     "sort": "h24_volume_usd_desc",
                     "include": "base_token,quote_token,dex,network",
@@ -494,6 +495,17 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(scan(mode, capital))
             except Exception as exc:  # surface the real failure, never fake data
                 return self._json({"error": str(exc), "mode": mode}, 502)
+        if parsed.path == "/api/cometaz":
+            try:
+                import cometaz as cometaz_mod
+                cached = _cache.get("cometaz")
+                if cached and time.time() - cached[0] < 900:
+                    return self._json(cached[1])
+                snapshot = cometaz_mod.run_snapshot()
+                _cache["cometaz"] = (time.time(), snapshot)
+                return self._json(snapshot)
+            except Exception as exc:
+                return self._json({"error": str(exc)}, 502)
         if parsed.path == "/api/health":
             return self._json({"ok": True,
                                "has_coingecko_key": bool(os.environ.get("COINGECKO_API_KEY"))})
