@@ -3,10 +3,19 @@
 An autonomous **scout for Solana's long tail**, built for the CoinGecko ×
 Superteam **Long Tail** hackathon (AI Agents track).
 
+**Live app (auto-scans every hour):**
+
+- **Stable / Emerging** — https://solscout.dpdns.org/stable-emerging
+- **Early Watch** — https://solscout.dpdns.org/early
+
+The live site runs on a Cloudflare Worker that re-scans Solana pools
+every hour, shows a countdown to the next scan (Los Angeles time), and
+publishes a log-scale Relative Rate chart vs SOL plus the tables
+below. Each row shows the token's mint address (shortened) linking to
+DexScreener for independent verification.
+
 Thousands of Solana pools compete for attention; most are unsafe or
-untradeable. This agent screens them on demand (one click or one
-command; results cached 15 minutes so repeat views do not burn API
-quota):
+untradeable. This agent screens them automatically:
 
 1. **Discovers** Solana pools with CoinGecko onchain data (megafilter,
    liquidity floor, volume-ranked), deduplicates by mint and picks each
@@ -14,17 +23,36 @@ quota):
 2. **Drops obvious risks** with a safety gate: live mint/freeze
    authority, honeypot flag, thin liquidity, low volume, few holders,
    concentrated top-10 holders. Rejected tokens are listed **with the
-   reason**, not hidden.
+   reason**, not hidden. Live mint authority, live freeze authority
+   and the honeypot flag are hard rejects on every table, no
+   exceptions.
 3. **Scores survivors 0–100** on closed 4H candles only: relative
    strength vs SOL (Rate, Relative Rate, Profit Fluctuation), volume
    and buy/sell flow, liquidity, holder/security, volatility risk.
-4. **Publishes two separate tables** so established coins are never
-   compared unfairly with new ones:
-   - **Stable** — pool age ≥30 days, liquidity ≥$500k
-   - **Emerging** — pool age ≥5 days, liquidity ≥$150k
+4. **Publishes three tables across two pages** so established coins
+   are never compared unfairly with new ones:
+
+   **Stable / Emerging page**
+   - **Stable** — pool age ≥21 days, liquidity ≥$300k, volume 24h
+     ≥$150k, ≥600 transactions/day, ≥2,000 holders, top-10 ≤40%
+   - **Emerging** — pool age ≥5 days, liquidity ≥$100k, volume 24h
+     ≥$50k, ≥200 transactions/day, ≥700 holders, top-10 ≤50%
+
+   **Early Watch page**
+   - **Early watch** — pool age 1–5 days, liquidity ≥$50k, volume 24h
+     ≥$50k, ≥200 transactions/day, ≥300 holders, top-10 ≤60%.
+     **High risk, watch only.** Early scores are not comparable with
+     Stable/Emerging scores: history is shorter and long-horizon
+     trend points are missing by construction.
 
    Grades: **A** ≥75 (worth watching), **B** 60–74, **C** <60,
    **Reject** = safety-gate failure regardless of trend score.
+
+   The live gates above were loosened from the original design during
+   live operation, after the stricter gates returned zero candidates.
+   The Python implementation in this repo (`cometaz.py`) keeps the
+   original stricter gates (Stable ≥30 days / ≥$500k liquidity,
+   Emerging ≥5 days / ≥$150k liquidity, no Early Watch table).
 5. **Explains itself**: every figure comes from an API response or a
    stated formula. A failed scan shows the error instead of fake data.
 
@@ -33,7 +61,28 @@ optional Phantom connection is read-only (public key display).
 
 ![Stable and emerging tables](docs/screenshot-tables.png)
 ![Safety gate rejections with reasons](docs/screenshot-safety-gate.png)
-![Relative Rate vs SOL](docs/screenshot-relative-rate.png)
+![Relative Rate vs SOL, log scale](docs/screenshot-relative-rate.png)
+![Early Watch page: 1–5 day pools, high risk, watch only](docs/screenshot-early.png)
+
+## Live deployment architecture
+
+The public site is a Cloudflare Worker (deployed separately; its code
+is not part of this repo) running the same screening logic in a
+reduced, free-tier form:
+
+- **Cron trigger every hour** runs the scan and stores the snapshot
+  in Cloudflare KV; the two pages are **server-rendered** from that
+  snapshot (chart SVG, tables, countdown, auto-reload after the next
+  scan), with a JSON endpoint at `/api/cometaz`.
+- **Subrequest budget:** the Workers free plan allows ~50
+  subrequests per invocation, so the live scan is reduced versus the
+  Python version — megafilter 5 pages instead of 15, and a
+  preliminary set of 30 candidates split as 22 mature (≥5 days) + 8
+  early (1–5 days) so young high-volume pools cannot crowd out
+  mature candidates. Trades-flow scoring is skipped when there are
+  more than 6 survivors.
+- The CoinGecko API key lives only in a Worker secret, never in code
+  or in this repo.
 
 ## Run it
 
@@ -82,15 +131,17 @@ GeckoTerminal") is shown in the UI and screenshots.
 - All discovery, candles, trades and token-safety data are Solana
   onchain data (network id `solana`, SPL token mints, DEX pools).
 - Optional read-only Phantom wallet connection (`window.solana.connect`).
-- Every candidate links to its mint on Solscan for independent
-  verification.
+- Every candidate shows its mint address, linking to DexScreener (live
+  site) or Solscan (local UI) for independent verification.
 
 ## What was built during the hackathon
 
-The agent, Solana integration, safety gate, Cometaz 4H scoring, UI and
-snapshot pipeline were built during the hackathon window (from 1 Dec).
-The sb1 pending-entry rule shown in preview mode comes from earlier
-backtest research; it is a paper-plan module, not the product's core.
+The agent, Solana integration, safety gate, Cometaz 4H scoring, UI,
+snapshot pipeline and the hourly Cloudflare Worker deployment with the
+Stable/Emerging and Early Watch pages were built during the hackathon
+window (from 1 Dec). The sb1 pending-entry rule shown in preview mode
+comes from earlier backtest research; it is a paper-plan module, not
+the product's core.
 
 ## Honest limits
 
@@ -99,4 +150,11 @@ backtest research; it is a paper-plan module, not the product's core.
   support live trading.
 - Top-10 holder concentration may include pool/treasury wallets, so
   some established tokens are rejected conservatively.
+- LP lock/burn status is not checked directly; a pool can pass every
+  gate here and still be rug-pulled by its LP holder.
+- Early Watch coins are 1–5 days old: extreme volatility is normal,
+  most will not survive to the Emerging table, and their scores are
+  not comparable with the other tables.
 - Pool age proxies token age. Scores change every closed 4H candle.
+- The complimentary CoinGecko Analyst key used for the live site ends
+  2026-12-31; after that the hourly scan needs a paid plan or stops.
